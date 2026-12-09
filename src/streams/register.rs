@@ -65,9 +65,22 @@ impl TimePoint {
 }
 
 impl ReceiverRegister {
+    /// A register asking for missing packets on the session's timer. Streams make theirs with
+    /// [`Self::with_nack_grace`].
+    #[cfg(any(test, feature = "_internal_test_exports"))]
     pub fn new(max_seq_no: Option<SeqNo>) -> Self {
+        Self::with_nack_grace(max_seq_no, None)
+    }
+
+    /// A register whose missing packets each get their own NACK deadline, `grace` after they
+    /// went missing (see [`NackRegister::with_grace`]). None: as [`Self::new`].
+    pub fn with_nack_grace(max_seq_no: Option<SeqNo>, grace: Option<Duration>) -> Self {
+        let nack = match grace {
+            Some(grace) => NackRegister::with_grace(max_seq_no, grace),
+            None => NackRegister::new(max_seq_no),
+        };
         ReceiverRegister {
-            nack: NackRegister::new(max_seq_no),
+            nack,
             first: None,
             count: 0,
             time_point_prior: None,
@@ -100,7 +113,7 @@ impl ReceiverRegister {
             self.first = Some(seq);
         }
 
-        let new = self.nack.update(seq);
+        let new = self.nack.update_at(seq, arrival);
 
         if new {
             self.count += 1;
@@ -135,6 +148,12 @@ impl ReceiverRegister {
         self.nack.nack_reports(now, rtt)
     }
 
+    /// With a NACK grace: when the next NACK report may be due (see
+    /// [`NackRegister::next_nack_at`]).
+    pub fn next_nack_at(&self, rtt: Option<Duration>) -> Option<Instant> {
+        self.nack.next_nack_at(rtt)
+    }
+
     /// Create a new reception report.
     ///
     /// This modifies the state since fraction_lost is calculated
@@ -161,7 +180,7 @@ impl ReceiverRegister {
     }
 
     pub fn clear(&mut self, max_seq_no: Option<SeqNo>) {
-        self.nack = NackRegister::new(max_seq_no);
+        self.nack = self.nack.new_like(max_seq_no);
         self.count = 0;
         self.first = None;
         self.time_point_prior = None;

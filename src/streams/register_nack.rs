@@ -6,6 +6,11 @@ use crate::rtp_::{Nack, NackEntry, ReportList, SeqNo};
 /// Number of out of order packets we keep track of for reports
 const MAX_MISORDER: u64 = 100;
 
+/// The same with per-packet NACK deadlines ([`NackRegister::with_grace`]). At a few thousand
+/// packets a second (tens of Mbit/s of video) 100 packets pass before a lost packet's first retry
+/// is due, so it would leave the window without one.
+const MAX_MISORDER_WITH_GRACE: u64 = 1000;
+
 /// The max number of NACKs we perform for a single packet
 const MAX_NACKS: u8 = 5;
 
@@ -22,6 +27,18 @@ pub struct NackRegister {
 
     /// Range of seq numbers considered NACK reporting.
     active: Option<Range<SeqNo>>,
+
+    /// With [`Self::with_grace`]: how long a packet is missing before its first NACK is due, each
+    /// packet on its own deadline. None: every missing packet is due at once (the session asks
+    /// on a timer).
+    grace: Option<Duration>,
+
+    /// With a grace: the earliest time a packet not yet asked for went missing. A lower bound,
+    /// refreshed by [`Self::nack_reports`], so the next request is never late.
+    earliest_missing: Option<Instant>,
+
+    /// With a grace: the earliest last request of a packet that may be asked for again.
+    earliest_asked: Option<Instant>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -29,6 +46,8 @@ struct PacketStatus {
     received: bool,
     nack_count: u8,
     last_nack_at: Option<Instant>,
+    /// With a grace: when a later packet showed this one missing.
+    missing_since: Option<Instant>,
 }
 
 impl PacketStatus {
@@ -36,11 +55,18 @@ impl PacketStatus {
         !self.received && self.nack_count < MAX_NACKS
     }
 
-    fn is_nack_due(&self, now: Instant, retry_interval: Duration) -> bool {
-        self.needs_nack()
-            && self
-                .last_nack_at
-                .is_none_or(|last| now.saturating_duration_since(last) >= retry_interval)
+    /// Whether to ask for this packet now: `grace` after it went missing (at once when that time
+    /// is unknown), then `retry_interval` after each request.
+    fn is_nack_due(&self, now: Instant, retry_interval: Duration, grace: Duration) -> bool {
+        if !self.needs_nack() {
+            return false;
+        }
+        match self.last_nack_at {
+            Some(last) => now.saturating_duration_since(last) >= retry_interval,
+            None => self
+                .missing_since
+                .is_none_or(|since| now.saturating_duration_since(since) >= grace),
+        }
     }
 
     fn mark_nacked(&mut self, now: Instant) {
@@ -53,6 +79,7 @@ impl PacketStatus {
         self.received = true;
         self.nack_count = 0;
         self.last_nack_at = None;
+        self.missing_since = None;
         new
     }
 
@@ -67,6 +94,7 @@ struct NackIterator<'a> {
     end: u64,
     now: Instant,
     retry_interval: Duration,
+    grace: Duration,
 }
 
 impl<'a> Iterator for NackIterator<'a> {
@@ -76,7 +104,7 @@ impl<'a> Iterator for NackIterator<'a> {
         self.next = (self.next..=self.end).find(|s| {
             self.reg
                 .packet((*s).into())
-                .is_nack_due(self.now, self.retry_interval)
+                .is_nack_due(self.now, self.retry_interval, self.grace)
         })?;
 
         let mut entry = NackEntry {
@@ -89,7 +117,7 @@ impl<'a> Iterator for NackIterator<'a> {
 
         for (i, s) in (self.next..self.end).take(16).enumerate() {
             let packet = self.reg.packet_mut(s.into());
-            if packet.is_nack_due(self.now, self.retry_interval) {
+            if packet.is_nack_due(self.now, self.retry_interval, self.grace) {
                 packet.mark_nacked(self.now);
                 entry.blp |= 1 << i
             }
@@ -105,9 +133,28 @@ impl NackRegister {
     ///
     /// The max_seq_no is to provide a starting point for ROC calculations.
     pub fn new(max_seq_no: Option<SeqNo>) -> Self {
+        Self::build(max_seq_no, BUFFER_SIZE, None)
+    }
+
+    /// A register giving each missing packet its own NACK deadline: the first `grace` after a
+    /// later packet showed it missing, retries as with [`Self::new`]. It also keeps a longer
+    /// window ([`MAX_MISORDER_WITH_GRACE`]).
+    pub fn with_grace(max_seq_no: Option<SeqNo>, grace: Duration) -> Self {
+        Self::build(max_seq_no, MAX_MISORDER_WITH_GRACE + 1, Some(grace))
+    }
+
+    /// An empty register of the same kind as this one.
+    pub fn new_like(&self, max_seq_no: Option<SeqNo>) -> Self {
+        Self::build(max_seq_no, self.packets.len() as u64, self.grace)
+    }
+
+    fn build(max_seq_no: Option<SeqNo>, size: u64, grace: Option<Duration>) -> Self {
         let mut n = NackRegister {
-            packets: vec![PacketStatus::default(); BUFFER_SIZE as usize],
+            packets: vec![PacketStatus::default(); size as usize],
             active: None,
+            grace,
+            earliest_missing: None,
+            earliest_asked: None,
         };
 
         if let Some(seq) = max_seq_no {
@@ -132,6 +179,15 @@ impl NackRegister {
     }
 
     pub fn update(&mut self, seq: SeqNo) -> bool {
+        self.record(seq, None)
+    }
+
+    /// As [`Self::update`], noting `now` as when the packets `seq` skips over went missing.
+    pub fn update_at(&mut self, seq: SeqNo, now: Instant) -> bool {
+        self.record(seq, Some(now))
+    }
+
+    fn record(&mut self, seq: SeqNo, now: Option<Instant>) -> bool {
         let Some(active) = self.active.clone() else {
             // automatically pick up the first seq number
             self.init_with_seq(seq);
@@ -148,7 +204,7 @@ impl NackRegister {
         let end = active.end.max(seq);
 
         let start: SeqNo = {
-            let min = end.saturating_sub(MAX_MISORDER);
+            let min = end.saturating_sub(self.packets.len() as u64 - 1);
             let mut start = (*active.start).max(min);
             while start < *end {
                 if !self.packet_mut(start.into()).received && start != *seq {
@@ -173,6 +229,10 @@ impl NackRegister {
             }
         }
 
+        if let (Some(now), Some(_)) = (now, self.grace) {
+            self.mark_missing_since(active.end, seq, start, now);
+        }
+
         if (start..=end).contains(&seq) {
             self.packet_mut(seq).mark_received();
         }
@@ -180,6 +240,19 @@ impl NackRegister {
         self.active = Some(start..end);
 
         new
+    }
+
+    /// Note `now` as when the packets after `previous_end` and before `seq` (not before the
+    /// window's new `start`) went missing.
+    fn mark_missing_since(&mut self, previous_end: SeqNo, seq: SeqNo, start: SeqNo, now: Instant) {
+        let first = (*previous_end + 1).max(*start);
+        if first >= *seq {
+            return;
+        }
+        for missing in first..*seq {
+            self.packet_mut(missing.into()).missing_since = Some(now);
+        }
+        self.earliest_missing = Some(self.earliest_missing.map_or(now, |t| t.min(now)));
     }
 
     fn init_with_seq(&mut self, seq: SeqNo) {
@@ -204,35 +277,76 @@ impl NackRegister {
 
     /// Create NACK reports for packets whose requests are due.
     ///
-    /// First requests are immediately eligible. Retries wait one receive-stream RTT plus
-    /// 5 ms, using 100 ms until RTT is known. Only included packets consume an attempt.
+    /// First requests are immediately eligible (with a grace: once it has passed). Retries wait
+    /// one receive-stream RTT plus 5 ms, using 100 ms until RTT is known. Only included packets
+    /// consume an attempt.
     pub fn nack_reports(
         &mut self,
         now: Instant,
         rtt: Option<Duration>,
     ) -> Option<impl Iterator<Item = Nack>> {
-        let retry_interval = rtt.unwrap_or(DEFAULT_RTT).saturating_add(NACK_RETRY_MARGIN);
+        let retry_interval = retry_interval(rtt);
+        let grace = self.grace.unwrap_or(Duration::ZERO);
         let Range { start, end } = self.active.clone()?;
-        let start =
-            (*start..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, retry_interval))?;
-
-        Some(
+        let first_due = (*start..=*end).find(|s| {
+            self.packet((*s).into())
+                .is_nack_due(now, retry_interval, grace)
+        });
+        let lists = first_due.map(|start| {
             ReportList::lists_from_iter(NackIterator {
                 reg: self,
                 next: start,
                 end: *end,
                 now,
                 retry_interval,
+                grace,
             })
-            .into_iter()
-            .map(|reports| {
-                Nack {
-                    sender_ssrc: 0.into(),
-                    ssrc: 0.into(), // changed when sending
-                    reports,
+        });
+        if self.grace.is_some() {
+            self.refresh_earliest();
+        }
+
+        Some(lists?.into_iter().map(|reports| {
+            Nack {
+                sender_ssrc: 0.into(),
+                ssrc: 0.into(), // changed when sending
+                reports,
+            }
+        }))
+    }
+
+    /// With a grace: when the next request may be due, never later than it is. A packet's first
+    /// request is due `grace` after it went missing, a retry one RTT plus 5 ms after the last
+    /// request. None without a grace, or when no packet waits for a request.
+    pub fn next_nack_at(&self, rtt: Option<Duration>) -> Option<Instant> {
+        let grace = self.grace?;
+        let first = self.earliest_missing.and_then(|t| t.checked_add(grace));
+        let retry = self
+            .earliest_asked
+            .and_then(|t| t.checked_add(retry_interval(rtt)));
+        first.into_iter().chain(retry).min()
+    }
+
+    /// Recompute the earliest times behind [`Self::next_nack_at`] from the packets still missing.
+    fn refresh_earliest(&mut self) {
+        let (mut missing, mut asked) = (None, None);
+        if let Some(active) = &self.active {
+            for seq in *active.start..=*active.end {
+                let packet = self.packet(seq.into());
+                if !packet.needs_nack() {
+                    continue;
                 }
-            }),
-        )
+                let (slot, time) = match packet.last_nack_at {
+                    Some(last) => (&mut asked, Some(last)),
+                    None => (&mut missing, packet.missing_since),
+                };
+                if let Some(time) = time {
+                    *slot = Some(slot.map_or(time, |t: Instant| t.min(time)));
+                }
+            }
+        }
+        self.earliest_missing = missing;
+        self.earliest_asked = asked;
     }
 
     /// Deadline for abandoning missing packets in a candidate's preceding sequence range.
@@ -278,6 +392,11 @@ impl NackRegister {
         let index = self.as_index(seq);
         &mut self.packets[index]
     }
+}
+
+/// How long after a request a packet may be asked for again.
+fn retry_interval(rtt: Option<Duration>) -> Duration {
+    rtt.unwrap_or(DEFAULT_RTT).saturating_add(NACK_RETRY_MARGIN)
 }
 
 #[cfg(test)]
@@ -580,7 +699,8 @@ mod test {
             assert!(
                 !reg.packets[i].received
                     && reg.packets[i].nack_count == 0
-                    && reg.packets[i].last_nack_at.is_none(),
+                    && reg.packets[i].last_nack_at.is_none()
+                    && reg.packets[i].missing_since.is_none(),
                 "dirty state at index {} outside of nack window {:?}",
                 i,
                 active,
@@ -995,5 +1115,78 @@ mod test {
             reports[1].blp, 0,
             "No missing packets in blp bits following 19"
         );
+    }
+
+    fn grace_entries(reg: &mut NackRegister, now: Instant, rtt: Option<Duration>) -> Vec<u16> {
+        reg.nack_reports(now, rtt)
+            .into_iter()
+            .flatten()
+            .flat_map(|nack| nack.reports)
+            .map(|entry| entry.pid)
+            .collect()
+    }
+
+    #[test]
+    fn grace_delays_the_first_request_and_retries_keep_their_own_time() {
+        let base = Instant::now();
+        let grace = Duration::from_millis(10);
+        let rtt = Some(Duration::from_millis(20));
+        let seen = base + Duration::from_millis(1);
+        let mut reg = NackRegister::with_grace(None, grace);
+        reg.update_at(10.into(), base);
+        reg.update_at(12.into(), seen);
+
+        assert_eq!(reg.next_nack_at(rtt), Some(seen + grace));
+        let early = seen + grace - Duration::from_nanos(1);
+        assert!(grace_entries(&mut reg, early, rtt).is_empty());
+        assert_eq!(grace_entries(&mut reg, seen + grace, rtt), [11]);
+
+        let retry = seen + grace + Duration::from_millis(25);
+        assert_eq!(reg.next_nack_at(rtt), Some(retry));
+        assert!(grace_entries(&mut reg, retry - Duration::from_nanos(1), rtt).is_empty());
+        assert_eq!(grace_entries(&mut reg, retry, rtt), [11]);
+        assert_not_dirty(&reg);
+    }
+
+    #[test]
+    fn a_packet_arriving_within_the_grace_is_not_asked_for() {
+        let base = Instant::now();
+        let grace = Duration::from_millis(10);
+        let mut reg = NackRegister::with_grace(None, grace);
+        reg.update_at(10.into(), base);
+        reg.update_at(12.into(), base);
+        reg.update_at(11.into(), base + Duration::from_millis(5));
+
+        // The wake-up time may be early until a report refreshes it.
+        assert_eq!(reg.next_nack_at(None), Some(base + grace));
+        assert!(grace_entries(&mut reg, base + grace, None).is_empty());
+        assert_eq!(reg.next_nack_at(None), None);
+    }
+
+    #[test]
+    fn without_a_grace_there_is_no_deadline_and_the_window_stays_short() {
+        let base = Instant::now();
+        let mut reg = NackRegister::new(None);
+        reg.update_at(10.into(), base);
+        reg.update_at(12.into(), base);
+        assert_eq!(reg.next_nack_at(None), None);
+        assert_eq!(reg.packets.len() as u64, MAX_MISORDER + 1);
+        assert!(reg.packets.iter().all(|p| p.missing_since.is_none()));
+    }
+
+    #[test]
+    fn with_a_grace_a_retry_is_due_after_a_hundred_more_packets() {
+        let base = Instant::now();
+        let mut reg = NackRegister::with_grace(None, Duration::ZERO);
+        reg.update_at(10.into(), base);
+        reg.update_at(12.into(), base);
+        assert_eq!(nack_entries(&mut reg, base, None).len(), 1);
+        for seq in 13..500 {
+            reg.update_at(seq.into(), base);
+        }
+        let retry = base + Duration::from_millis(105);
+        assert_eq!(reg.next_nack_at(None), Some(retry));
+        assert_eq!(nack_entries(&mut reg, retry, None).len(), 1);
+        assert_eq!(reg.new_like(None).packets.len(), reg.packets.len());
     }
 }

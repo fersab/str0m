@@ -75,6 +75,12 @@ pub struct StreamRx {
     /// Set on first ever packet.
     register: Option<ReceiverRegister>,
 
+    /// With a grace each missing packet gets its own NACK deadline (see
+    /// [`RtcConfig::set_nack_grace`]).
+    ///
+    /// [`RtcConfig::set_nack_grace`]: crate::RtcConfig::set_nack_grace
+    nack_grace: Option<Duration>,
+
     /// Sequence and replay tracking for RTX. NACKs and reception reports use the main register.
     ///
     /// Set on the first authenticated RTX packet or restored from remembered sequence history.
@@ -174,6 +180,7 @@ impl StreamRx {
             sender_info: None,
             reset_roc: None,
             register: None,
+            nack_grace: None,
             register_rtx: None,
             red_recent: VecDeque::new(),
             last_time: None,
@@ -379,9 +386,10 @@ impl StreamRx {
             return header.sequence_number(self.register_rtx.as_ref().map(|r| r.max_seq()));
         }
 
-        let register = self
-            .register
-            .get_or_insert_with(|| ReceiverRegister::new(max_seq_lookup(header.ssrc)));
+        let grace = self.nack_grace;
+        let register = self.register.get_or_insert_with(|| {
+            ReceiverRegister::with_nack_grace(max_seq_lookup(header.ssrc), grace)
+        });
 
         // If the user has called `reset_seq_no`, this is the time to handle it, but only
         // if the incoming packet is for main (not repair).
@@ -815,6 +823,23 @@ impl StreamRx {
         received.checked_add(rtt.saturating_mul(3))
     }
 
+    /// Give each missing packet its own NACK deadline, `grace` after it went missing (see
+    /// [`RtcConfig::set_nack_grace`]). Set before the first packet arrives.
+    ///
+    /// [`RtcConfig::set_nack_grace`]: crate::RtcConfig::set_nack_grace
+    pub(crate) fn set_nack_grace(&mut self, grace: Option<Duration>) {
+        self.nack_grace = grace;
+    }
+
+    /// With a NACK grace: when this stream's next NACK may be due. None without a grace, when
+    /// NACKs are off, or when no packet waits for a request.
+    pub(crate) fn next_nack_at(&self) -> Option<Instant> {
+        if !self.nack_enabled() {
+            return None;
+        }
+        self.register.as_ref()?.next_nack_at(self.stats.rtt)
+    }
+
     /// Whether this stream should keep its NACK timer active.
     ///
     /// Paused streams finish pending retries before disabling NACK reports.
@@ -843,6 +868,11 @@ impl StreamRx {
         feedback: &mut VecDeque<Rtcp>,
     ) -> Option<()> {
         if !self.nack_enabled() {
+            return None;
+        }
+
+        // With per-packet deadlines, leave the register alone until one of its packets is due.
+        if self.nack_grace.is_some() && self.next_nack_at().is_none_or(|due| due > now) {
             return None;
         }
 

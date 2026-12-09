@@ -48,6 +48,7 @@ pub struct RtcConfig {
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
     pub(crate) reordering_timeout_audio: Option<Duration>,
+    pub(crate) nack_grace: Option<Duration>,
     pub(crate) pause_threshold: Duration,
     pub(crate) send_buffer_audio: usize,
     pub(crate) send_buffer_video: usize,
@@ -617,6 +618,42 @@ impl RtcConfig {
         self.reordering_size_video
     }
 
+    /// Sets when missing incoming packets are asked for again (NACK).
+    ///
+    /// `None` asks on a timer: every 33 ms, for each packet missing at that moment, and for a
+    /// packet already asked for once a round trip plus 5 ms has passed since its last request.
+    /// A lost packet waits up to 33 ms before its first request.
+    ///
+    /// `Some(grace)` gives every missing packet its own deadline instead: its first request goes
+    /// out once it has been missing for `grace`, and each retry once a round trip plus 5 ms has
+    /// passed since the last request. The grace lets packets that only arrive out of order come
+    /// in before they are asked for; `Duration::ZERO` asks as soon as a later packet shows one
+    /// missing. This shortens a frame's wait for a lost packet to about the grace plus a round
+    /// trip, at the cost of more NACK packets (up to one per request instead of one per 33 ms).
+    /// Each incoming stream then also tracks the last 1000 packets instead of 100, so that at
+    /// high packet rates a lost packet stays tracked for its retries.
+    ///
+    /// Until the round trip is measured, 100 ms is assumed.
+    ///
+    /// Default: `None`
+    pub fn set_nack_grace(mut self, grace: Option<Duration>) -> Self {
+        self.nack_grace = grace;
+        self
+    }
+
+    /// Returns the setting for when missing packets are asked for again.
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder();
+    ///
+    /// // Defaults to None: on a 33 ms timer.
+    /// assert_eq!(config.nack_grace(), None);
+    /// ```
+    pub fn nack_grace(&self) -> Option<Duration> {
+        self.nack_grace
+    }
+
     /// Sets how long an incoming stream may receive no packets before it is reported paused.
     /// Defaults to 1.5 seconds and applies to all incoming streams created by this `Rtc`.
     pub fn set_pause_threshold(mut self, threshold: Duration) -> Self {
@@ -928,6 +965,7 @@ impl Default for RtcConfig {
             bwe_smoothing: true,
             reordering_size_audio: 15,
             reordering_size_video: 30,
+            nack_grace: None,
             reordering_timeout_audio: Some(Duration::from_secs(1)),
             pause_threshold: Duration::from_millis(1500),
             send_buffer_audio: 50,

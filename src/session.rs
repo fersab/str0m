@@ -45,6 +45,7 @@ use crate::{RtcConfig, RtcError};
 
 /// Minimum interval between NACK polls. Per-packet retries also wait for RTT.
 /// Keep this high enough to avoid additional problems in very bad network conditions.
+/// Not used with [`RtcConfig::set_nack_grace`], where each packet has its own deadline.
 const NACK_MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Delay between reports of TWCC. This is deliberately very low.
@@ -73,6 +74,7 @@ pub(crate) struct Session {
     reordering_size_audio: usize,
     reordering_size_video: usize,
     reordering_timeout_audio: Option<Duration>,
+    nack_grace: Option<Duration>,
     intervals: RtcpReportIntervals,
     pub send_buffer_audio: usize,
     pub send_buffer_video: usize,
@@ -180,11 +182,13 @@ impl Session {
         Session {
             id,
             medias: vec![],
-            streams: Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold),
+            streams: Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold)
+                .with_nack_grace(config.nack_grace),
             app: None,
             reordering_size_audio: config.reordering_size_audio,
             reordering_size_video: config.reordering_size_video,
             reordering_timeout_audio: config.reordering_timeout_audio,
+            nack_grace: config.nack_grace,
             intervals: config.intervals,
             send_buffer_audio: config.send_buffer_audio,
             send_buffer_video: config.send_buffer_video,
@@ -1359,6 +1363,11 @@ impl Session {
     }
 
     fn nack_at(&self) -> Option<Instant> {
+        if self.nack_grace.is_some() {
+            // Each missing packet has its own deadline: wake when the earliest is due.
+            return self.streams.next_nack_at();
+        }
+
         // Paused streams stop counting as NACK-enabled once their pending retries finish,
         // so an idle session doesn't wake every NACK_MIN_INTERVAL for as long as it lives.
         if !self.streams.any_nack_enabled() {

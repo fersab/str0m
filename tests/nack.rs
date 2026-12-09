@@ -10,7 +10,7 @@ use str0m::rtp::{ExtensionValues, RawPacket, RtpWrite, SeqNo, Ssrc};
 use str0m::{Event, Input, Output, Reason, Rtc, RtcError};
 
 mod common;
-use common::{connect_l_r, connect_l_r_with_rtc, init_crypto_default, init_log, progress};
+use common::{Peer, connect_l_r, connect_l_r_with_rtc, init_crypto_default, init_log, progress};
 
 #[test]
 fn nack_receive_retransmits_without_another_timeout() -> Result<(), RtcError> {
@@ -406,6 +406,106 @@ pub fn nack_delay() -> Result<(), RtcError> {
         assert!(received >= sent);
         assert!(*received - *sent <= Duration::from_millis(10));
     }
+
+    Ok(())
+}
+
+#[test]
+pub fn nack_grace_asks_for_each_packet_on_its_own_deadline() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+
+    let grace = Duration::from_millis(10);
+    let builder = |peer: Peer| {
+        let builder = Rtc::builder().set_rtp_mode(true).enable_raw_packets(true);
+        match peer.crypto_provider() {
+            Some(crypto) => builder.set_crypto_provider(crypto),
+            None => builder,
+        }
+    };
+    let now = Instant::now();
+    let receiver = builder(Peer::Right).set_nack_grace(Some(grace)).build(now);
+    let (mut l, mut r) = connect_l_r_with_rtc(builder(Peer::Left).build(now), receiver);
+
+    let mid = "vid".into();
+    let ssrc: Ssrc = 42.into();
+    let rtx: Ssrc = 44.into();
+    l.direct_api().declare_media(mid, MediaKind::Video);
+    l.direct_api().declare_stream_tx(ssrc, Some(rtx), mid, None);
+    r.direct_api().declare_media(mid, MediaKind::Video);
+    r.direct_api().expect_stream_rx(ssrc, Some(rtx), mid, None);
+    let max = l.last.max(r.last);
+    l.last = max;
+    r.last = max;
+    let pt = l.params_vp8().pt();
+
+    // One packet every 5 ms: 47_003 comes 5 ms late (inside the grace), 47_005 never comes.
+    let mut counts: VecDeque<u64> = [0, 1, 2, 4, 3, 5, 6, 7, 8, 9, 10].into();
+    let mut write_at = l.last + Duration::from_millis(5);
+    while l.duration() < Duration::from_secs(2) {
+        if l.start + l.duration() > write_at {
+            write_at = l.last + Duration::from_millis(5);
+            if let Some(count) = counts.pop_front() {
+                let wallclock = l.start + l.duration();
+                if count != 5 {
+                    let time = (count * 1000 + 47_000_000) as u32;
+                    l.direct_api().stream_tx(&ssrc).unwrap().write_rtp(
+                        RtpWrite::new(pt, (47_000 + count).into(), time, wallclock, [1, 2, 3, 4])
+                            .nackable(true),
+                    );
+                }
+            }
+        }
+        progress(&mut l, &mut r)?;
+    }
+
+    let asked_for = |seq: u16| -> Vec<Instant> {
+        r.events
+            .iter()
+            .filter_map(|(t, e)| match e.as_raw_packet() {
+                Some(RawPacket::RtcpTx(Rtcp::Nack(n)))
+                    if n.reports.iter().any(|entry| {
+                        entry
+                            .into_iter((seq as u64).into())
+                            .any(|s| *s == seq as u64)
+                    }) =>
+                {
+                    Some(*t)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(
+        asked_for(47_003).is_empty(),
+        "a packet inside the grace is not asked for"
+    );
+
+    // The harness stamps events made while handling a packet with the receiver's next timer
+    // time, so only requests made at their own deadline carry exact times.
+    let gap_seen = r
+        .events
+        .iter()
+        .find_map(|(t, e)| match e.as_raw_packet() {
+            Some(RawPacket::RtpRx(h, _)) if h.sequence_number == 47_006 => Some(*t),
+            _ => None,
+        })
+        .expect("47006 received");
+    let nacks = asked_for(47_005);
+    assert_eq!(nacks.len(), 5);
+    assert!(
+        nacks[0] <= gap_seen + grace,
+        "first request within the grace"
+    );
+
+    // Retries keep their own time, not the 33 ms timer's: the round trip plus 5 ms. This test
+    // link answers every report at once (delay 0), so the round trip stays unmeasured: 100 ms.
+    let retry = Duration::from_millis(105);
+    assert!(
+        nacks[1..].windows(2).all(|pair| pair[1] - pair[0] == retry),
+        "retries at {:?}",
+        nacks.iter().map(|t| *t - gap_seen).collect::<Vec<_>>()
+    );
 
     Ok(())
 }

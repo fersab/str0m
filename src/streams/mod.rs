@@ -156,6 +156,11 @@ pub(crate) struct Streams {
     /// hard cap when selecting RTX cache entries for spurious padding.
     mtu_warn: usize,
     pause_threshold: Duration,
+
+    /// Given to every new receive stream (see [`RtcConfig::set_nack_grace`]).
+    ///
+    /// [`RtcConfig::set_nack_grace`]: crate::RtcConfig::set_nack_grace
+    nack_grace: Option<Duration>,
 }
 
 /// Delay between cleaning up the RxLookup.
@@ -185,7 +190,17 @@ impl Streams {
             enable_stats,
             mtu_warn,
             pause_threshold,
+            nack_grace: None,
         }
+    }
+
+    /// Give every receive stream made from now on this NACK grace (see
+    /// [`RtcConfig::set_nack_grace`]).
+    ///
+    /// [`RtcConfig::set_nack_grace`]: crate::RtcConfig::set_nack_grace
+    pub(crate) fn with_nack_grace(mut self, grace: Option<Duration>) -> Self {
+        self.nack_grace = grace;
+        self
     }
 
     pub(crate) fn map_dynamic_by_rid(
@@ -306,10 +321,12 @@ impl Streams {
         midrid: MidRid,
         suppress_nack: bool,
     ) -> &mut StreamRx {
-        let stream = self
-            .streams_rx
-            .entry(ssrc)
-            .or_insert_with(|| StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold));
+        let (pause_threshold, nack_grace) = (self.pause_threshold, self.nack_grace);
+        let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
+            let mut stream = StreamRx::new(ssrc, midrid, suppress_nack, pause_threshold);
+            stream.set_nack_grace(nack_grace);
+            stream
+        });
 
         if let Some(rtx) = rtx {
             stream.maybe_reset_rtx(rtx);
@@ -756,6 +773,14 @@ impl Streams {
         self.streams_rx
             .values()
             .find(|s| s.ssrc() == ssrc || s.rtx() == Some(ssrc))
+    }
+
+    /// With a NACK grace: when the next NACK of any receive stream may be due.
+    pub(crate) fn next_nack_at(&self) -> Option<Instant> {
+        self.streams_rx
+            .values()
+            .filter_map(|s| s.next_nack_at())
+            .min()
     }
 
     /// Whether any receive stream currently needs NACK reports (see [`StreamRx::nack_enabled`]).
