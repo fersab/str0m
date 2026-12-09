@@ -28,7 +28,7 @@ pub(crate) struct StreamTxStats {
     /// count of NACKs received
     nacks: u64,
     /// round trip time
-    /// Can be null in case of missing or bad reports
+    /// None until a report gives one; a report that cannot keeps the last one measured.
     rtt: Option<Duration>,
     /// losses collecter from RR (known packets, lost ratio)
     losses: Losses,
@@ -84,15 +84,18 @@ impl StreamTxStats {
         self.firs += 1;
     }
 
-    /// The round trip time from the last reception report, if any.
+    /// The round trip time from the last reception report that gave one, if any.
     pub(crate) fn rtt(&self) -> Option<Duration> {
         self.rtt
     }
 
     pub fn update_with_rr(&mut self, now: Instant, last_sent_seq_no: SeqNo, r: ReceptionReport) {
         let ntp_time = now.to_ntp_duration();
-        let rtt = calculate_rtt(ntp_time, r.last_sr_delay, r.last_sr_time);
-        self.rtt = rtt;
+        // A report that cannot give a round trip (no SR seen yet, or sent so soon after the SR
+        // that its delay reads 0, as on a loopback link) keeps the last one measured.
+        if let Some(rtt) = calculate_rtt(ntp_time, r.last_sr_delay, r.last_sr_time) {
+            self.rtt = Some(rtt);
+        }
 
         // The last_sent_seq_no should be in the vicinity of the rr.max_seq.
         let ext_seq = extend_u32(Some(*last_sent_seq_no), r.max_seq).into();
@@ -191,5 +194,42 @@ impl Losses {
             return;
         };
         losses.drain(..losses.len().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::time::{Duration, Instant};
+
+    use crate::rtp_::ReceptionReport;
+    use crate::util::{InstantExt, SystemTimeExt};
+
+    use super::StreamTxStats;
+
+    /// A reception report answering an SR sent 250 ms before `now`, `delay` (1/65_536 s) after it.
+    fn report(now: Instant, delay: u32) -> ReceptionReport {
+        let sent = now - Duration::from_millis(250);
+        ReceptionReport {
+            ssrc: 1.into(),
+            fraction_lost: 0,
+            packets_lost: 0,
+            max_seq: 0,
+            jitter: 0,
+            last_sr_time: (sent.to_system_time().as_ntp_64() >> 16) as u32,
+            last_sr_delay: delay,
+        }
+    }
+
+    #[test]
+    fn a_report_without_a_round_trip_keeps_the_last() {
+        let now = Instant::now();
+        let mut stats = StreamTxStats::new(false);
+        stats.update_with_rr(now, 0.into(), report(now, 3276));
+        let measured = stats.rtt().expect("a round trip");
+        assert!((Duration::from_millis(199)..=Duration::from_millis(201)).contains(&measured));
+
+        // Sent within 1/65_536 s of the SR: the delay reads 0 and gives no round trip.
+        stats.update_with_rr(now, 0.into(), report(now, 0));
+        assert_eq!(stats.rtt(), Some(measured));
     }
 }

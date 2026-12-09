@@ -331,8 +331,11 @@ impl StreamRx {
 
     fn set_dlrr_item(&mut self, now: Instant, dlrr: DlrrItem) {
         let ntp_time = now.to_ntp_duration();
-        let rtt = calculate_rtt(ntp_time, dlrr.last_rr_delay, dlrr.last_rr_time);
-        self.stats.rtt = rtt;
+        // A DLRR that cannot give a round trip (sent so soon after our RRTR that its delay reads
+        // 0, as on a loopback link) keeps the last one measured.
+        if let Some(rtt) = calculate_rtt(ntp_time, dlrr.last_rr_delay, dlrr.last_rr_time) {
+            self.stats.rtt = Some(rtt);
+        }
     }
 
     pub(crate) fn paused_at(&self) -> Option<Instant> {
@@ -1164,6 +1167,18 @@ mod tests {
                 assert!((Duration::from_millis(199)..=Duration::from_millis(201)).contains(&rtt));
             }
         }
+
+        // A DLRR whose delay reads 0 gives no round trip: the last one measured stays.
+        let measured = streams.stream_rx(&7.into()).unwrap().stats.rtt;
+        streams.handle_dlrr(
+            now,
+            DlrrItem {
+                ssrc: default_ssrc,
+                last_rr_time,
+                last_rr_delay: 0,
+            },
+        );
+        assert_eq!(streams.stream_rx(&7.into()).unwrap().stats.rtt, measured);
     }
 
     #[test]
