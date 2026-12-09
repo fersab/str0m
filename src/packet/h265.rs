@@ -1665,23 +1665,10 @@ impl Depacketizer for H265Depacketizer {
         false
     }
 
-    fn is_partition_tail(&self, marker: bool, payload: &[u8]) -> bool {
-        if payload.len() < H265NALU_HEADER_SIZE {
-            return false;
-        }
-
-        let header = H265NALUHeader::new(payload[0], payload[1]);
-
-        // For FU packets, check E (end) flag
-        if header.is_fragmentation_unit() {
-            if payload.len() < H265NALU_HEADER_SIZE + 1 {
-                return false;
-            }
-            let fu_header = H265FragmentationUnitHeader(payload[2]);
-            return fu_header.e();
-        }
-
-        // For all other packet types, rely on RTP marker bit
+    fn is_partition_tail(&self, marker: bool, _payload: &[u8]) -> bool {
+        // A picture ends at the RTP marker (RFC 7798 4.1), as in H.264. The end flag of a
+        // fragmentation unit only ends one NAL unit: a picture of several slices, or a keyframe
+        // whose parameter sets come before its slice, went to the depacketizer in pieces.
         marker
     }
 }
@@ -3979,14 +3966,19 @@ mod test {
                 "FU middle packet should not be partition tail"
             );
 
-            // FU end packet (E=1) should be partition tail
+            // FU end packet (E=1) ends its NAL unit, not the picture: only the marker does
+            // (one slice of several, or a keyframe's slice after its parameter sets)
             let fu_end = vec![
                 0x62, 0x01, // FU indicator (type 49)
                 0x53, // FU header: S=0, E=1, type=19
             ];
             assert!(
-                depacketizer.is_partition_tail(false, &fu_end),
-                "FU end packet should be partition tail"
+                !depacketizer.is_partition_tail(false, &fu_end),
+                "FU end packet without the marker should not be partition tail"
+            );
+            assert!(
+                depacketizer.is_partition_tail(true, &fu_end),
+                "FU end packet with the marker should be partition tail"
             );
 
             // Aggregation packet with marker should be partition tail

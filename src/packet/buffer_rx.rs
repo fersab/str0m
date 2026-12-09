@@ -1121,7 +1121,7 @@ mod test {
     }
 
     #[test]
-    fn h265_sample_ending_mid_frame_has_no_dependency_descriptor() {
+    fn h265_sample_is_the_whole_frame_up_to_the_marker() {
         let packet = |seq: u64, time: u64, marker: bool, descriptor: [u8; 3]| {
             let mut header = RtpHeader {
                 marker,
@@ -1144,17 +1144,17 @@ mod test {
         let now = Instant::now();
         let mut buf = DepacketizingBuffer::new(crate::format::Codec::H265.into(), 3);
 
-        // Frame 5 is a slice in two fragmentation units, then a slice in one packet. H.265 ends
-        // a sample with the fragmented NAL unit, before the frame ends.
+        // Frame 5 is a slice in two fragmentation units, then a slice in one packet. Its sample
+        // ends at the marker, as in H.264, not where the fragmented NAL unit ends: the frame is
+        // one sample, with the frame's first descriptor.
         buf.push(packet(1, 3000, false, [0x80, 0, 5]), [0x62, 1, 0x81, 1, 2]);
         buf.push(packet(2, 3000, false, [0x00, 0, 5]), [0x62, 1, 0x41, 3, 4]);
         buf.push(packet(3, 3000, true, [0x40, 0, 5]), [0x02, 1, 5, 6]);
-        let fragmented = buf.pop(now, None).unwrap().unwrap();
-        assert_eq!(*fragmented.seq_range().end(), 2.into());
-        assert_eq!(descriptor(&fragmented), None);
-        let rest = buf.pop(now, None).unwrap().unwrap();
-        assert_eq!(*rest.seq_range().start(), 3.into());
-        assert_eq!(descriptor(&rest), None);
+        let frame = buf.pop(now, None).unwrap().unwrap();
+        assert_eq!(*frame.seq_range().start(), 1.into());
+        assert_eq!(*frame.seq_range().end(), 3.into());
+        let first_of_5 = DependencyDescriptor::from_bytes([0x80, 0, 5]).unwrap();
+        assert_eq!(descriptor(&frame), Some(first_of_5));
 
         // Frame 6 is a single fragmented NAL unit, so its sample holds the whole frame.
         buf.push(packet(4, 6000, false, [0x80, 0, 6]), [0x62, 1, 0x81, 1, 2]);
