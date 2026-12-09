@@ -34,7 +34,7 @@ use crate::rtp_::SeqNo;
 use crate::rtp_::SeqNoWindow;
 use crate::rtp_::{Bitrate, ExtensionMap, Goodbye, Mid, ReportList, Rtcp, RtcpFb};
 use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
-use crate::rtp_::{RtpHeader, SessionId, TwccPacketId};
+use crate::rtp_::{Rebuilt, RtpHeader, SessionId, TwccPacketId};
 use crate::rtp_::{SrtpContext, Ssrc};
 use crate::rtp_::{TwccRecvRegister, TwccSendRegister};
 use crate::stats::StatsSnapshot;
@@ -623,6 +623,16 @@ impl Session {
 
         trace!("Handle RTP: {:?}", header);
 
+        // FlexFEC repair packets name the stream they protect in their CSRC, not the MID/SSRC
+        // mapping media uses.
+        // FlexFEC's payload type never reaches the media path: its packets are repairs or nothing.
+        if self.is_flexfec_pt(header.payload_type) {
+            if header.csrc_count > 0 {
+                self.handle_flexfec(now, &header, buf);
+            }
+            return;
+        }
+
         // Early repair padding has no main stream yet, but still needs transport feedback.
         let mapped = self.mid_and_ssrc_for_header(now, &header);
         let can_receive = mapped.is_some() || self.is_early_rtx_padding(&header);
@@ -709,11 +719,27 @@ impl Session {
             }
         };
 
+        // Where FlexFEC was negotiated, keep the packet as it came (header and plaintext payload)
+        // to rebuild others from. Resends do not count: their header extensions are their own.
+        // Frame mode only: RTP mode leaves loss recovery to the user.
+        let fec_media = mapped.and_then(|(mid, _)| self.medias.iter().find(|m| m.mid() == mid));
+        let fec_on = !self.rtp_mode
+            && fec_media.is_some_and(|m| flexfec_pt(&self.codec_config, m).is_some());
+        let fec_rebuilt = match &mut stream {
+            Some(stream) if fec_on && !is_repair => {
+                stream.fec_on_media(seq_no, &buf[..header.header_len], data)
+            }
+            _ => vec![],
+        };
+
         let data = if header.has_padding {
             match RtpHeader::unpad_payload(data) {
                 Some(d) => d,
                 None => {
                     trace!("unpadding of unprotected payload failed");
+                    if let Some((_, ssrc)) = mapped {
+                        self.deliver_rebuilt(now, ssrc, fec_rebuilt);
+                    }
                     return;
                 }
             }
@@ -783,6 +809,11 @@ impl Session {
 
             // header.ssrc is changed by un_rtx() above to be main SSRC.
             update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+
+            // A resend's bytes differ from the original's: FlexFEC cannot rebuild from it.
+            if fec_on {
+                stream.fec_on_resend(seq_no);
+            }
 
             // Update primary recovery state, but RTX arrival must not update primary jitter.
             let receipt = stream.update_register(now, &header, clock_rate, false, seq_no, true);
@@ -890,6 +921,128 @@ impl Session {
             media.depayload(
                 stream.rid(),
                 rec_packet,
+                self.reordering_size_audio,
+                self.reordering_size_video,
+                &self.codec_config,
+            );
+        }
+
+        self.deliver_rebuilt(now, ssrc, fec_rebuilt);
+    }
+
+    /// Whether `header` is a FlexFEC repair packet: a negotiated FlexFEC payload type, naming
+    /// the protected stream in its CSRC.
+    fn is_flexfec_pt(&self, pt: Pt) -> bool {
+        self.codec_config
+            .params()
+            .iter()
+            .any(|p| p.pt() == pt && p.spec().codec.is_flexfec())
+    }
+
+    /// Takes a FlexFEC repair packet: decrypts it, counts it for transport-wide feedback like any
+    /// packet that arrived, and hands it to the stream it protects, delivering what it rebuilds.
+    fn handle_flexfec(&mut self, now: Instant, header: &RtpHeader, buf: &[u8]) {
+        let protected = Ssrc::from(header.csrc[0]);
+        let Some(stream) = self.streams.stream_rx(&protected) else {
+            trace!("FlexFEC for unknown SSRC: {}", protected);
+            return;
+        };
+        let media = self.medias.iter().find(|m| m.mid() == stream.mid());
+        if media.and_then(|m| flexfec_pt(&self.codec_config, m)) != Some(header.payload_type) {
+            return;
+        }
+        let Some(srtp) = self.srtp_rx.as_mut() else {
+            return;
+        };
+        let history = self.max_rx_seq_lookup.get(&header.ssrc);
+        let seq_no = header.sequence_number(history.map(|h| h.max_seq()));
+        if !history.is_none_or(|h| h.accepts(seq_no)) {
+            return;
+        }
+        let Some(data) = srtp.unprotect_rtp(buf, header, *seq_no) else {
+            return;
+        };
+        let data = if header.has_padding {
+            RtpHeader::unpad_payload(data)
+        } else {
+            Some(data)
+        };
+        let Some(payload) = data.map(<[u8]>::to_vec) else {
+            return;
+        };
+        if let Some(raw_packets) = &mut self.raw_packets {
+            raw_packets.push_back(Box::new(RawPacket::RtpRx(header.clone(), payload.clone())));
+        }
+        if let Some(transport_cc) = header.ext_vals.transport_cc {
+            if let Some(seq) = self.twcc_rx_register.extend_seq(transport_cc) {
+                self.twcc_rx_register.update_seq(seq, now);
+            }
+        }
+        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+        if self.rtp_mode {
+            return;
+        }
+        let Some(stream) = self.streams.stream_rx(&protected) else {
+            return;
+        };
+        let rebuilt = stream.fec_on_repair(&payload);
+        self.deliver_rebuilt(now, protected, rebuilt);
+    }
+
+    /// Feeds packets of the stream `ssrc` rebuilt by FlexFEC into the receive path like packets
+    /// rebuilt from RED: not asked for again, but not counted as received either (reception
+    /// reports and stats keep the loss), no jitter or transport feedback (they did not come over
+    /// the wire), and nothing if the packet itself arrived meanwhile. Only a video codec the
+    /// stream's m-line negotiated is accepted. Frame mode only.
+    fn deliver_rebuilt(&mut self, now: Instant, ssrc: Ssrc, rebuilt: Vec<Rebuilt>) {
+        if self.rtp_mode || rebuilt.is_empty() {
+            return;
+        }
+        for (_, bytes) in rebuilt {
+            let Some(header) = RtpHeader::parse(&bytes, &self.exts) else {
+                continue;
+            };
+            let Some(stream) = self.streams.stream_rx(&ssrc) else {
+                return;
+            };
+            let mid = stream.mid();
+            let Some(media) = self.medias.iter().find(|m| m.mid() == mid) else {
+                return;
+            };
+            let pt = header.payload_type;
+            let Some(params) = self.codec_config.params().iter().find(|p| {
+                p.pt() == pt && p.spec().codec.is_video() && media.remote_pts().contains(&pt)
+            }) else {
+                continue;
+            };
+            let clock_rate = params.spec().rtp_clock_rate();
+            let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
+            let seq_no = stream.extend_seq(&header, false, max_seq_lookup);
+            if !stream.is_new_packet(false, seq_no) {
+                continue;
+            }
+            let body = &bytes[header.header_len..];
+            let body = if header.has_padding {
+                RtpHeader::unpad_payload(body)
+            } else {
+                Some(body)
+            };
+            let Some(body) = body else {
+                continue;
+            };
+            update_max_seq(&mut self.max_rx_seq_lookup, ssrc, seq_no);
+            let Some(stream) = self.streams.stream_rx(&ssrc) else {
+                return;
+            };
+            let time = stream.mark_fec_rebuilt(now, seq_no, (header.timestamp, clock_rate));
+            let packet = stream.make_rtp_packet(now, header, Arc::from(body), seq_no, time);
+            let rid = stream.rid();
+            let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) else {
+                continue;
+            };
+            media.depayload(
+                rid,
+                packet,
                 self.reordering_size_audio,
                 self.reordering_size_video,
                 &self.codec_config,
@@ -1241,11 +1394,18 @@ impl Session {
         // Figure out which, if any, queue to poll
         // The cluster_id is captured by the pacer at poll time, before register_send() might clear it
         let (midrid, cluster_id) = self.pacer.poll_queue()?;
-        let stream = self.streams.stream_tx_by_midrid(midrid)?;
+        let mut stream = self.streams.stream_tx_by_midrid(midrid)?;
         let Some(media) = self.medias.iter().find(|m| m.mid() == stream.mid()) else {
             trace!("Pacer pointed to mid {} which has no media", midrid.mid());
             return None;
         };
+        // FlexFEC repair packets only where the m-line negotiated them, on an SSRC of their own.
+        let fec_pt = flexfec_pt(&self.codec_config, media);
+        if fec_pt.is_some() && stream.wants_fec_ssrc() {
+            self.streams.start_fec_sender(midrid);
+            stream = self.streams.stream_tx_by_midrid(midrid)?;
+        }
+
         let buf = &mut self.poll_packet_buf;
         let twcc_seq = self.twcc;
 
@@ -1257,7 +1417,7 @@ impl Session {
         let twcc_enabled = exts.id_of(Extension::TransportSequenceNumber).is_some();
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let receipt = stream.poll_packet(now, exts, twcc, params, buf)?;
+        let receipt = stream.poll_packet(now, exts, twcc, params, fec_pt, buf)?;
 
         let PacketReceipt {
             header,
@@ -1607,6 +1767,15 @@ fn un_red<'a>(header: &mut RtpHeader, data: &'a [u8], pt: Pt) -> Option<UnRed<'a
         primary: primary?,
         redundant,
     })
+}
+
+/// The FlexFEC payload type `media` negotiated, if any.
+fn flexfec_pt(codecs: &CodecConfig, media: &Media) -> Option<Pt> {
+    codecs
+        .params()
+        .iter()
+        .find(|p| p.spec().codec.is_flexfec() && media.remote_pts().contains(&p.pt()))
+        .map(|p| p.pt())
 }
 
 fn make_max_seq_lookup(map: &HashMap<Ssrc, SeqNoWindow>) -> impl Fn(Ssrc) -> Option<SeqNo> + '_ {

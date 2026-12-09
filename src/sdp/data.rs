@@ -431,7 +431,7 @@ impl MediaLine {
             .filter(|(pt, c)| {
                 c.codec.is_audio()
                     || c.codec.is_video()
-                    || (c.codec.is_tele() && self.pts.contains(pt))
+                    || ((c.codec.is_tele() || c.codec.is_flexfec()) && self.pts.contains(pt))
             })
             .filter_map(|(pt, c)| {
                 let mut p = PayloadParams::new(*pt, None, (*c).into());
@@ -1125,6 +1125,9 @@ pub enum FormatParam {
     /// Declines the payload type.
     AmrWbUnsupported,
 
+    /// FlexFEC (RFC 8627) repair window in microseconds.
+    RepairWindow(u32),
+
     /// RTX (resend) codecs, which PT it concerns.
     Apt(Pt),
 
@@ -1182,6 +1185,7 @@ impl FormatParam {
             "mode-change-period" if v == "2" => Some(AmrWbUnsupported),
             "interleaving" => Some(AmrWbUnsupported),
             "apt" => v.parse::<u8>().map(|v| Apt(Pt::from(v))).ok(),
+            "repair-window" => v.parse().map(RepairWindow).ok(),
             _ => None,
         }
         .unwrap_or_else(|| {
@@ -1288,11 +1292,16 @@ impl fmt::Display for FormatParam {
             }
             AmrWbUnsupported => Ok(()),
             Apt(v) => write!(f, "apt={v}"),
+            RepairWindow(v) => write!(f, "repair-window={v}"),
             Red(v) => write!(f, "{v}/{v}"),
             Unknown => Ok(()),
         }
     }
 }
+
+/// The FlexFEC repair window str0m offers, in microseconds: a frame's repair packets follow it
+/// well within this.
+const FLEXFEC_REPAIR_WINDOW_US: u32 = 200_000;
 
 impl PayloadParams {
     pub(crate) fn as_media_attrs(&self, attrs: &mut Vec<MediaAttribute>) {
@@ -1339,6 +1348,9 @@ impl PayloadParams {
                     .telephone_event_max
                     .unwrap_or(FormatParams::DEFAULT_TELEPHONE_EVENT_MAX),
             )]
+        } else if self.spec.codec.is_flexfec() {
+            // RFC 8627 §5.1.1: the repair window is required.
+            vec![FormatParam::RepairWindow(FLEXFEC_REPAIR_WINDOW_US)]
         } else {
             self.spec.format.to_format_param()
         };

@@ -17,10 +17,10 @@ use crate::pacer::QueueState;
 use crate::packet::Vp8Patch;
 use crate::rtp_::MidRid;
 use crate::rtp_::{Bitrate, Descriptions, Extension, ExtensionMap, ExtensionValues, Frequency};
+use crate::rtp_::{FecEncoder, SRTP_BLOCK_SIZE, SeqNo};
 use crate::rtp_::{MAX_BLANK_PADDING_PAYLOAD_SIZE, Sdes, SdesType};
 use crate::rtp_::{MediaTime, Mid, NackEntry, ReportList, Rtcp, RtpHeader};
 use crate::rtp_::{Pt, Rid, RtcpFb, SenderInfo, SenderReport, Ssrc};
-use crate::rtp_::{SRTP_BLOCK_SIZE, SeqNo};
 use crate::session::PacketReceipt;
 use crate::stats::StatsSnapshot;
 use crate::util::value_history::ValueHistory;
@@ -108,6 +108,13 @@ pub struct StreamTx {
 
     /// If we are using RTX, this is the seq no counter.
     seq_no_rtx: SeqNo,
+
+    /// FlexFEC: the share of repair packets per frame, 0 for none (see [`Self::set_fec_rate`]).
+    fec_rate: f32,
+
+    /// FlexFEC repair packets, once a rate is set: their SSRC and sequence numbers, the frame
+    /// being protected, and the repair packets waiting to be sent.
+    fec: Option<FecSender>,
 
     /// The last seq_no that we sent, either by increasing seq_no ourselves (media API), or by
     /// direct RTP mode writing.
@@ -371,6 +378,8 @@ impl StreamTx {
             clock_rate: None,
             seq_no: SeqNo::default(),
             seq_no_rtx: SeqNo::default(),
+            fec_rate: 0.0,
+            fec: None,
             last_sent_seq_no: SeqNo::default(),
             last_used: already_happened(),
             rtp_and_wallclock: None,
@@ -488,6 +497,42 @@ impl StreamTx {
         self.unpaced = Some(unpaced);
     }
 
+    /// Set how many FlexFEC (RFC 8627) repair packets to send per frame, as a share of the
+    /// frame's packets: 0.1 adds one repair packet per ten (at least one per frame), 0 sends none
+    /// (the default). Clamped to 0..=1.
+    ///
+    /// Repair packets go out only when FlexFEC was negotiated for this stream's m-line (see
+    /// [`CodecConfig::enable_flexfec`][crate::format::CodecConfig::enable_flexfec]). Each lets the
+    /// receiver rebuild one lost packet of its frame without a resend; the frame's packets are
+    /// spread over the repair packets so that a burst of losses still comes back.
+    pub fn set_fec_rate(&mut self, rate: f32) {
+        self.fec_rate = if rate.is_nan() {
+            0.0
+        } else {
+            rate.clamp(0.0, 1.0)
+        };
+    }
+
+    /// Whether a repair rate is set but the repair packets have no SSRC yet.
+    pub(crate) fn wants_fec_ssrc(&self) -> bool {
+        self.fec_rate > 0.0 && self.fec.is_none()
+    }
+
+    /// Starts FlexFEC repair packets on `ssrc` (unused by any other stream).
+    pub(crate) fn start_fec(&mut self, ssrc: Ssrc) {
+        self.fec = Some(FecSender::new(ssrc));
+    }
+
+    /// The SSRC of this stream's FlexFEC repair packets, once started.
+    pub(crate) fn fec_ssrc(&self) -> Option<Ssrc> {
+        self.fec.as_ref().map(|f| f.ssrc)
+    }
+
+    /// The FlexFEC repair rate set by [`Self::set_fec_rate`].
+    pub fn fec_rate(&self) -> f32 {
+        self.fec_rate
+    }
+
     /// Write RTP packet to a send stream.
     ///
     /// The write command carries the RTP payload and optional RTP metadata.
@@ -566,6 +611,7 @@ impl StreamTx {
         exts: &ExtensionMap,
         twcc: Option<&mut u64>,
         params: &[PayloadParams],
+        fec_pt: Option<Pt>,
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
         let mid = self.midrid.mid();
@@ -579,6 +625,8 @@ impl StreamTx {
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
 
         let (next, is_padding) = if let Some(next) = self.poll_packet_resend(now) {
+            (next, false)
+        } else if let Some(next) = self.poll_packet_repair(fec_pt) {
             (next, false)
         } else if let Some(next) = self.poll_packet_regular(now) {
             (next, false)
@@ -667,6 +715,15 @@ impl StreamTx {
 
                 header_ref.clone()
             }
+            // A FlexFEC repair packet was given its header when it was made. It always says
+            // which m-line it belongs to, and names the layer it repairs as RTX does.
+            NextPacketKind::Repair => {
+                let mut header = header_ref.clone();
+                header.ext_vals.mid = Some(mid);
+                header.ext_vals.rid = None;
+                header.ext_vals.rid_repair = rid;
+                header
+            }
             NextPacketKind::Blank(_) if is_probe => {
                 // Non-media probes use their negotiated main PT and own sequence
                 // counter, rather than rewriting the header for an RTX stream.
@@ -736,7 +793,7 @@ impl StreamTx {
         let pkt = &next.pkt;
 
         let body_len = match next.kind {
-            NextPacketKind::Regular | NextPacketKind::Resend(_) => {
+            NextPacketKind::Regular | NextPacketKind::Resend(_) | NextPacketKind::Repair => {
                 let body_len = pkt.payload.len();
                 if let Some(patch) = pkt.vp8_patch.as_ref() {
                     patch.copy_to(pkt.payload.as_ref(), &mut body_out[..body_len]);
@@ -785,8 +842,15 @@ impl StreamTx {
         }
 
         let seq_no = next.seq_no;
-        if next.kind == NextPacketKind::Regular {
+        let kind = next.kind;
+        if kind == NextPacketKind::Regular {
             self.last_sent_seq_no = seq_no;
+            self.protect_with_fec(fec_pt, seq_no, &header, buf, now);
+        }
+        if kind == NextPacketKind::Repair {
+            if let Some(fec) = &mut self.fec {
+                fec.queue.pop_front();
+            }
         }
 
         self.last_used = now;
@@ -910,6 +974,45 @@ impl StreamTx {
             seq_no,
             pkt,
         })
+    }
+
+    /// The next FlexFEC repair packet waiting to be sent; none, and none kept, once FlexFEC is no
+    /// longer negotiated (`fec_pt`).
+    fn poll_packet_repair(&mut self, fec_pt: Option<Pt>) -> Option<NextPacket<'_>> {
+        let fec = self.fec.as_mut()?;
+        if fec_pt.is_none() {
+            fec.reset();
+            return None;
+        }
+        let pkt = fec.queue.front_mut()?;
+        Some(NextPacket {
+            kind: NextPacketKind::Repair,
+            seq_no: pkt.seq_no,
+            pkt,
+        })
+    }
+
+    /// Feeds a sent media packet (the plaintext `packet` in `buf`) to the FlexFEC encoder, and
+    /// queues the repair packets of a frame it completes. Does nothing unless FlexFEC was
+    /// negotiated (`fec_pt`) and a rate is set.
+    fn protect_with_fec(
+        &mut self,
+        fec_pt: Option<Pt>,
+        seq_no: SeqNo,
+        header: &RtpHeader,
+        packet: &[u8],
+        now: Instant,
+    ) {
+        let (Some(fec_pt), Some(fec)) = (fec_pt, &mut self.fec) else {
+            return;
+        };
+        let repairs = fec
+            .encoder
+            .push(*seq_no as u16, packet, header.marker, self.fec_rate);
+        let mid = self.midrid.mid();
+        for payload in repairs {
+            fec.queue_repair(payload, fec_pt, (self.ssrc, mid), header.timestamp, now);
+        }
     }
 
     fn poll_packet_regular(&mut self, now: Instant) -> Option<NextPacket<'_>> {
@@ -1201,6 +1304,10 @@ impl StreamTx {
             snapshot.merge(&snapshot_resend);
         }
 
+        if let Some(snapshot_repair) = self.queue_state_repair(now) {
+            snapshot.merge(&snapshot_repair);
+        }
+
         if let Some(snapshot_padding) = self.queue_state_padding(now) {
             snapshot.merge(&snapshot_padding);
         }
@@ -1238,6 +1345,29 @@ impl StreamTx {
         snapshot.created_at = now;
         snapshot.update_priority(QueuePriority::Media);
 
+        Some(snapshot)
+    }
+
+    /// FlexFEC repair packets waiting to be sent, as media for the pacer.
+    fn queue_state_repair(&self, now: Instant) -> Option<QueueSnapshot> {
+        let queue = &self.fec.as_ref()?.queue;
+        if queue.is_empty() {
+            return None;
+        }
+        let mut snapshot = queue
+            .iter()
+            .fold(QueueSnapshot::default(), |mut snapshot, p| {
+                snapshot.total_queue_time_origin += now.saturating_duration_since(p.timestamp);
+                snapshot.byte_size += p.payload.len();
+                snapshot.packet_count += 1;
+                snapshot.first_unsent = snapshot
+                    .first_unsent
+                    .map(|i| i.min(p.timestamp))
+                    .or(Some(p.timestamp));
+                snapshot
+            });
+        snapshot.created_at = now;
+        snapshot.update_priority(QueuePriority::Media);
         Some(snapshot)
     }
 
@@ -1339,6 +1469,9 @@ impl StreamTx {
         self.rtx_cache.clear();
         self.resends.clear();
         self.padding = 0;
+        if let Some(fec) = &mut self.fec {
+            fec.reset();
+        }
     }
 
     /// Reset this stream to use a new SSRC and optionally a new RTX SSRC.
@@ -1391,6 +1524,71 @@ enum NextPacketKind {
     Regular,
     Resend(SeqNo),
     Blank(u8),
+    /// A FlexFEC repair packet.
+    Repair,
+}
+
+/// FlexFEC (RFC 8627) repair packets of one stream: their own SSRC and sequence numbers, the
+/// frame being protected, and the repair packets waiting to be sent.
+#[derive(Debug)]
+struct FecSender {
+    ssrc: Ssrc,
+    seq_no: SeqNo,
+    encoder: FecEncoder,
+    queue: VecDeque<RtpPacket>,
+}
+
+impl FecSender {
+    fn new(ssrc: Ssrc) -> Self {
+        FecSender {
+            ssrc,
+            seq_no: SeqNo::default(),
+            encoder: FecEncoder::default(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Forget the frame being protected and the repair packets not yet sent.
+    fn reset(&mut self) {
+        self.encoder = FecEncoder::default();
+        self.queue.clear();
+    }
+
+    /// Queues a repair packet protecting the packets of the stream `(ssrc, mid)`, with the
+    /// timestamp of the media packet that completed its frame. Its CSRC names the protected
+    /// stream (RFC 8627 §4.2.1), and it always carries the MID.
+    fn queue_repair(
+        &mut self,
+        payload: Vec<u8>,
+        pt: Pt,
+        (protected, mid): (Ssrc, Mid),
+        timestamp: u32,
+        now: Instant,
+    ) {
+        let seq_no = self.seq_no.inc();
+        let mut csrc = [0; 15];
+        csrc[0] = *protected;
+        let mut header = RtpHeader {
+            payload_type: pt,
+            sequence_number: *seq_no as u16,
+            timestamp,
+            ssrc: self.ssrc,
+            csrc_count: 1,
+            csrc,
+            ..Default::default()
+        };
+        header.ext_vals.mid = Some(mid);
+        self.queue.push_back(RtpPacket {
+            seq_no,
+            time: MediaTime::ZERO,
+            header,
+            payload: payload.into(),
+            vp8_patch: None,
+            timestamp: now,
+            last_sender_info: None,
+            nackable: false,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1438,7 +1636,7 @@ mod test {
             let mut twcc = 42;
             let mut buf = vec![];
             let receipt = stream
-                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), None, &mut buf)
                 .unwrap();
             assert_eq!(
                 receipt.header.ext_vals.abs_send_time,
@@ -1499,7 +1697,7 @@ mod test {
                 stream.write_rtp(write);
                 stream.send_queue.handle_timeout(start);
                 stream
-                    .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                    .poll_packet(start, &exts, None, codecs.params(), None, &mut buf)
                     .expect("a queued packet to send");
             }
             let nack = |stream: &mut StreamTx, at: Instant| {
@@ -1558,7 +1756,7 @@ mod test {
             stream.send_queue.handle_timeout(now);
             if i >= 5 {
                 stream
-                    .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+                    .poll_packet(now, &exts, None, codecs.params(), None, &mut buf)
                     .expect("a queued packet to send");
             }
         }
@@ -1580,14 +1778,14 @@ mod test {
         let exts = ExtensionMap::standard();
         sender.generate_padding(241);
         let first = sender
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), None, &mut buf)
             .unwrap();
         assert_eq!(first.payload_size, 240);
         assert!(first.header.has_padding);
         assert_eq!(first.header.ext_vals.abs_send_time, Some(now));
         assert_eq!(*first.seq_no, 65_535);
         let second = sender
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), None, &mut buf)
             .unwrap();
         assert_eq!(*second.seq_no, 65_536);
         assert_eq!(second.header.sequence_number, 0);
@@ -1620,7 +1818,7 @@ mod test {
         let stream = streams.stream_tx_by_midrid(queue).unwrap();
         stream.generate_padding(480);
         let first = stream
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), None, &mut buf)
             .unwrap();
         assert_eq!(first.header.ext_vals.mid, Some("aud".into()));
 
@@ -1634,12 +1832,12 @@ mod test {
         let stream = streams.stream_tx_by_midrid(queue).unwrap();
         assert!(
             stream
-                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), None, &mut buf)
                 .is_none()
         );
         stream.generate_padding(240);
         let second = stream
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), None, &mut buf)
             .unwrap();
         assert_eq!(*second.seq_no, *first.seq_no + 1);
         assert_eq!(second.header.ext_vals.transport_cc, Some(1));
@@ -1724,12 +1922,12 @@ mod test {
                 .write_rtp(RtpWrite::new(pt, 3.into(), 0, start, vec![1_u8; 1000]).nackable(true));
             stream.send_queue.handle_timeout(start);
             stream
-                .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(start, &exts, None, codecs.params(), None, &mut buf)
                 .unwrap();
             let resent_at = start + Duration::from_millis(10);
             stream.handle_nack([NackEntry { pid: 3, blp: 0 }].into_iter(), resent_at);
             let old_repair = stream
-                .poll_packet(resent_at, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(resent_at, &exts, None, codecs.params(), None, &mut buf)
                 .unwrap();
             assert_eq!(old_repair.header.ssrc, 44.into());
             if change_ssrc {
@@ -1741,12 +1939,12 @@ mod test {
             stream.write_rtp(RtpWrite::new(pt, 3.into(), 0, now, vec![2_u8; 1000]).nackable(true));
             stream.send_queue.handle_timeout(now);
             let original = stream
-                .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(now, &exts, None, codecs.params(), None, &mut buf)
                 .unwrap();
             let (ssrc, rtx) = if change_ssrc { (46, 48) } else { (42, 44) };
             assert_eq!(original.header.ssrc, ssrc.into());
             stream.handle_nack([NackEntry { pid: 3, blp: 0 }].into_iter(), now);
-            let repair = stream.poll_packet(now, &exts, None, codecs.params(), &mut buf);
+            let repair = stream.poll_packet(now, &exts, None, codecs.params(), None, &mut buf);
             results.push(repair.is_some_and(|packet| packet.header.ssrc == rtx.into()));
         }
         assert_eq!(

@@ -101,6 +101,12 @@ impl ReceiverRegister {
         self.nack.update(seq);
     }
 
+    /// As [`Self::mark_recovered`], for a packet rebuilt at `now` (FlexFEC): packets it skips over
+    /// count as missing since `now`.
+    pub fn mark_recovered_at(&mut self, seq: SeqNo, now: Instant) {
+        self.nack.update_at(seq, now);
+    }
+
     pub fn update(
         &mut self,
         seq: SeqNo,

@@ -601,6 +601,12 @@ impl Streams {
                 continue;
             }
 
+            // And FlexFEC repair streams.
+            let has_fec_tx = self.streams_tx.values().any(|s| s.fec_ssrc() == Some(ssrc));
+            if has_fec_tx {
+                continue;
+            }
+
             // Not used
             break ssrc;
         }
@@ -682,6 +688,20 @@ impl Streams {
             queue.use_for_padding = !media_padding;
             Some(queue)
         })
+    }
+
+    /// Gives the stream `midrid` an SSRC for its FlexFEC repair packets once it has a repair rate
+    /// and none yet: one no other stream uses.
+    pub(crate) fn start_fec_sender(&mut self, midrid: MidRid) {
+        let wants = self
+            .stream_tx_by_midrid(midrid)
+            .is_some_and(|s| s.wants_fec_ssrc());
+        if wants {
+            let ssrc = self.new_ssrc();
+            if let Some(stream) = self.stream_tx_by_midrid(midrid) {
+                stream.start_fec(ssrc);
+            }
+        }
     }
 
     pub(crate) fn stream_tx_by_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamTx> {

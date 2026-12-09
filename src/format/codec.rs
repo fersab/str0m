@@ -88,6 +88,10 @@ pub enum Codec {
     /// it appears in `a=rtpmap` lines and wraps a primary audio codec.
     #[doc(hidden)]
     Red,
+    /// RFC 8627 FlexFEC repair packets. Not a codec either: it appears in `a=rtpmap` lines of
+    /// video m-lines, see [`CodecConfig::enable_flexfec`][super::CodecConfig::enable_flexfec].
+    #[doc(hidden)]
+    FlexFec,
     /// For RTP mode. No codec.
     #[doc(hidden)]
     Null,
@@ -114,6 +118,11 @@ impl Codec {
     /// Tells if this is the telephone-event RTP payload format.
     pub fn is_tele(&self) -> bool {
         *self == Codec::Tele
+    }
+
+    /// Tells if this is FlexFEC (RFC 8627) repair packets.
+    pub fn is_flexfec(&self) -> bool {
+        *self == Codec::FlexFec
     }
 
     /// Audio/Video.
@@ -143,8 +152,9 @@ impl<'a> From<&'a str> for Codec {
             "vp9" => Codec::Vp9,
             "av1" => Codec::Av1,
             "telephone-event" => Codec::Tele,
-            "rtx" => Codec::Rtx, // resends
-            "red" => Codec::Red, // RFC 2198 redundancy
+            "rtx" => Codec::Rtx,         // resends
+            "red" => Codec::Red,         // RFC 2198 redundancy
+            "flexfec" => Codec::FlexFec, // RFC 8627 repair packets
             _ => Codec::Unknown,
         }
     }
@@ -168,6 +178,7 @@ impl fmt::Display for Codec {
             Codec::Tele => write!(f, "telephone-event"),
             Codec::Rtx => write!(f, "rtx"),
             Codec::Red => write!(f, "red"),
+            Codec::FlexFec => write!(f, "flexfec"),
             Codec::Null => write!(f, "null"),
             Codec::Unknown => write!(f, "unknown"),
         }

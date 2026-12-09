@@ -302,8 +302,9 @@ impl PayloadParams {
             return None;
         }
 
-        // Telephone events match by clock rate, regardless of channel count.
-        if c0.codec.is_tele() {
+        // Telephone events match by clock rate, regardless of channel count. FlexFEC too,
+        // whatever repair window either side asks for.
+        if c0.codec.is_tele() || c0.codec.is_flexfec() {
             return Some(Self::EXACT_MATCH_SCORE);
         }
 

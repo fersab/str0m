@@ -219,6 +219,8 @@ impl FormatParams {
             BareRange(_) | BarePtList(_) => {}
             OctetAlign(v) => self.octet_align = Some(*v),
             ModeSet(v) => self.mode_set = Some(*v),
+            // FlexFEC matches by clock rate whatever repair window a peer asks for.
+            RepairWindow(_) => {}
             AmrWbUnsupported => {}
             Apt(_) => {}
             Red(_) => {}

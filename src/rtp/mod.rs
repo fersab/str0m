@@ -2,6 +2,9 @@ mod id;
 pub(crate) use id::MidRid;
 pub use id::{Mid, Pt, Rid, SeqNo, SessionId, Ssrc, TwccClusterId, TwccSeq};
 
+mod flexfec;
+pub(crate) use flexfec::{FecDecoder, FecEncoder, Rebuilt};
+
 mod seq_no_window;
 pub(crate) use seq_no_window::SeqNoWindow;
 

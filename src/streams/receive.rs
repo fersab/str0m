@@ -8,6 +8,7 @@ use crate::packet::MAX_RED_RECOVERY_DEPTH;
 use crate::rtp_::MidRid;
 use crate::rtp_::SeqNoWindow;
 use crate::rtp_::{Bitrate, DlrrItem, ExtendedReport, extend_u32};
+use crate::rtp_::{FecDecoder, Rebuilt, extend_u16};
 use crate::rtp_::{Fir, FirEntry, Frequency, MediaTime, Remb};
 use crate::rtp_::{Mid, Pli, Pt, ReceiverReport};
 use crate::rtp_::{ReportBlock, ReportList, Rid, Rrtr, Rtcp};
@@ -80,6 +81,10 @@ pub struct StreamRx {
     ///
     /// [`RtcConfig::set_nack_grace`]: crate::RtcConfig::set_nack_grace
     nack_grace: Option<Duration>,
+
+    /// FlexFEC: rebuilds lost packets from repair packets. Made with the first packet kept for it,
+    /// once FlexFEC was negotiated for this stream's m-line.
+    fec: Option<FecDecoder>,
 
     /// Sequence and replay tracking for RTX. NACKs and reception reports use the main register.
     ///
@@ -181,6 +186,7 @@ impl StreamRx {
             reset_roc: None,
             register: None,
             nack_grace: None,
+            fec: None,
             register_rtx: None,
             red_recent: VecDeque::new(),
             last_time: None,
@@ -831,6 +837,55 @@ impl StreamRx {
         self.nack_grace = grace;
     }
 
+    /// Keeps a packet as it arrived on the wire (its RTP header bytes and plaintext payload) for
+    /// FlexFEC to rebuild others from. Returns the packets it lets a waiting repair packet
+    /// rebuild. Not for resends: their header extensions differ from the original's.
+    pub(crate) fn fec_on_media(
+        &mut self,
+        seq_no: SeqNo,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Vec<Rebuilt> {
+        let ssrc = *self.ssrc;
+        self.fec
+            .get_or_insert_with(FecDecoder::default)
+            .on_media(seq_no, (header, payload), ssrc)
+    }
+
+    /// Notes that `seq_no` came as a resend, for FlexFEC: repair packets covering it can no longer
+    /// rebuild anything.
+    pub(crate) fn fec_on_resend(&mut self, seq_no: SeqNo) {
+        if let Some(fec) = &mut self.fec {
+            fec.on_resend(seq_no);
+        }
+    }
+
+    /// Records that `seq_no` was rebuilt from FlexFEC repair packets at `now`: like a packet
+    /// rebuilt from RED, not counted as received (reception reports still show the loss) and not
+    /// asked for again. Returns its extended media time.
+    pub(crate) fn mark_fec_rebuilt(
+        &mut self,
+        now: Instant,
+        seq_no: SeqNo,
+        (timestamp, clock_rate): (u32, Frequency),
+    ) -> MediaTime {
+        if let Some(register) = &mut self.register {
+            register.mark_recovered_at(seq_no, now);
+        }
+        let previous = self.last_time.map(|t| t.numer());
+        MediaTime::new(extend_u32(previous, timestamp), clock_rate)
+    }
+
+    /// Takes a FlexFEC repair packet's payload protecting this stream. Returns the packets it lets
+    /// us rebuild.
+    pub(crate) fn fec_on_repair(&mut self, payload: &[u8]) -> Vec<Rebuilt> {
+        let max_seq = self.register.as_ref().and_then(|r| r.max_seq()).map(|s| *s);
+        let ssrc = *self.ssrc;
+        self.fec
+            .get_or_insert_with(FecDecoder::default)
+            .on_repair(payload, ssrc, |base| extend_u16(max_seq, base).into())
+    }
+
     /// With a NACK grace: when this stream's next NACK may be due. None without a grace, when
     /// NACKs are off, or when no packet waits for a request.
     pub(crate) fn next_nack_at(&self) -> Option<Instant> {
@@ -944,6 +999,7 @@ impl StreamRx {
         if let Some(r) = &mut self.register {
             r.clear(max_seq_lookup(self.ssrc));
         }
+        self.fec = None;
 
         if self.register_rtx.is_some() {
             self.register_rtx = self
@@ -973,6 +1029,7 @@ impl StreamRx {
 
         // Reset all SSRC-specific state
         self.register = None;
+        self.fec = None;
         self.red_recent.clear();
         self.last_time = None;
         self.last_clock_rate = None;
@@ -1027,6 +1084,7 @@ impl StreamRx {
     pub fn reset_roc(&mut self, roc: u64) {
         self.register = None;
         self.register_rtx = None;
+        self.fec = None;
         self.red_recent.clear();
         self.reset_roc = Some(roc);
     }

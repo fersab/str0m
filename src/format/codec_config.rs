@@ -68,6 +68,8 @@ pub(crate) const PT_PCMA_RED: Pt = Pt::new_with_value(60);
 
 /// Default payload type for AMR-WB.
 pub(crate) const PT_AMR_WB: Pt = Pt::new_with_value(122);
+/// FlexFEC (RFC 8627) repair packets, on video m-lines.
+const PT_FLEXFEC: Pt = Pt::new_with_value(116);
 
 /// Session config for all codecs.
 #[derive(Debug, Clone, Default)]
@@ -368,6 +370,30 @@ impl CodecConfig {
         self.red_distances = sane.into_boxed_slice();
     }
 
+    /// Offer and accept FlexFEC (RFC 8627) repair packets on video m-lines.
+    ///
+    /// Negotiated like a codec: a peer receives repair packets only when both sides enable it.
+    /// A sender adds them once told how many per frame with
+    /// [`StreamTx::set_fec_rate`][crate::rtp::StreamTx::set_fec_rate]; a receiver rebuilds lost
+    /// packets from them in frame mode (in RTP mode they are dropped).
+    ///
+    /// This is the RFC's `flexfec`, flexible mask only; browsers offer the older draft
+    /// `flexfec-03`, which this does not match.
+    pub fn enable_flexfec(&mut self, enabled: bool) {
+        self.params.retain(|c| c.spec.codec != Codec::FlexFec);
+        if !enabled {
+            return;
+        }
+        self.add_config(
+            PT_FLEXFEC,
+            None,
+            Codec::FlexFec,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams::default(),
+        )
+    }
+
     /// Add a default VP8 payload type.
     pub fn enable_vp8(&mut self, enabled: bool) {
         self.params.retain(|c| c.spec.codec != Codec::Vp8);
@@ -575,7 +601,7 @@ impl CodecConfig {
 
         self.params.iter().filter(move |p| {
             if kind == MediaKind::Video {
-                p.spec.codec.is_video()
+                p.spec.codec.is_video() || p.spec.codec.is_flexfec()
             } else {
                 p.spec.codec.is_audio()
                     || (p.spec.codec.is_tele()

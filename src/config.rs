@@ -323,6 +323,14 @@ impl RtcConfig {
         self
     }
 
+    /// Offer and accept FlexFEC (RFC 8627) repair packets on video m-lines.
+    ///
+    /// See [`CodecConfig::enable_flexfec`][crate::format::CodecConfig::enable_flexfec].
+    pub fn enable_flexfec(mut self, enabled: bool) -> Self {
+        self.codec_config.enable_flexfec(enabled);
+        self
+    }
+
     /// Enable H264 video codec.
     ///
     /// Enabled by default.
